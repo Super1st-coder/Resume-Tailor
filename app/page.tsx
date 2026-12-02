@@ -22,6 +22,13 @@ import {
 } from "@/lib/contact-icons";
 import { BulletRuleFixer } from "@/lib/bullet-rules";
 import {
+  COVER_LETTER_STORAGE_KEY,
+  buildCoverLetterDoc,
+  coverLetterParagraphs,
+  coverLetterPrompt,
+  resumeHeader,
+} from "@/lib/cover-letter";
+import {
   canPickFolder,
   downloadFile,
   ensureWriteAccess,
@@ -1165,10 +1172,29 @@ function buildDocFromResponse(
   });
 }
 
+/** DOCX -> PDF on the server (LibreOffice; nothing is kept there). Throws on failure. */
+async function docToPdfBlob(doc: Document): Promise<Blob> {
+  const base64 = await Packer.toBase64String(doc);
+  const res = await fetch("/api/convert", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dataBase64: base64 }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (typeof data?.pdfBase64 === "string" && data.pdfBase64) {
+    const bin = atob(data.pdfBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: "application/pdf" });
+  }
+  throw new Error(data?.pdfError || data?.error || `PDF conversion failed (${res.status})`);
+}
+
 /**
  * Turn the generated DOCX into a PDF (server converts with MS Word and keeps
  * nothing), then save it on the user's PC: into the chosen folder as
  * <folder>\<person>\<Company_Role>\, or as a normal browser download.
+ * The cover letter PDF, when given, is saved next to it.
  */
 type SaveResult = { path: string; pdfError?: string };
 
@@ -1178,7 +1204,8 @@ async function saveResumeToPc(
   folder: string,
   filename: string,
   jobDescription: string,
-  saveDir: SaveDirHandle | null
+  saveDir: SaveDirHandle | null,
+  coverLetter: Blob | null = null
 ): Promise<SaveResult> {
   let fileBlob: Blob | null = null;
   const fileName = filename.replace(/\.docx$/i, ".pdf");
@@ -1208,10 +1235,12 @@ async function saveResumeToPc(
   if (!fileBlob) throw new Error(`PDF conversion failed: ${pdfError ?? "unknown error"}`);
 
   const jdName = `${fileName.replace(/\.pdf$/i, "")} - JD.txt`;
+  const coverName = `${fileName.replace(/\.pdf$/i, "")} - Cover Letter.pdf`;
   const hasJd = jobDescription.trim().length > 0;
 
   if (saveDir) {
     const files: { name: string; data: Blob | string }[] = [{ name: fileName, data: fileBlob }];
+    if (coverLetter) files.push({ name: coverName, data: coverLetter });
     if (hasJd) files.push({ name: jdName, data: jobDescription });
     const path = await saveIntoFolder(saveDir, name, folder, files);
     return { path };
@@ -1219,6 +1248,7 @@ async function saveResumeToPc(
 
   const downloadName = `${folder} - ${fileName}`;
   downloadFile(downloadName, fileBlob);
+  if (coverLetter) downloadFile(`${folder} - ${coverName}`, coverLetter);
   if (hasJd) {
     downloadFile(`${folder} - ${jdName}`, new Blob([jobDescription], { type: "text/plain;charset=utf-8" }));
   }
@@ -1744,6 +1774,24 @@ export default function Home() {
       /* ignore */
     }
   }, []);
+  // "Also create a cover letter" (on by default; remembered per browser).
+  const [withCoverLetter, setWithCoverLetter] = useState(true);
+  const [coverWarning, setCoverWarning] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(COVER_LETTER_STORAGE_KEY) === "off") setWithCoverLetter(false);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  function toggleCoverLetter(on: boolean) {
+    setWithCoverLetter(on);
+    try {
+      localStorage.setItem(COVER_LETTER_STORAGE_KEY, on ? "on" : "off");
+    } catch {
+      /* not remembered */
+    }
+  }
   const [loading, setLoading] = useState(false);
   const [loadingLabel, setLoadingLabel] = useState("Calling LLM…");
   const [error, setError] = useState<string | null>(null);
@@ -1861,7 +1909,8 @@ export default function Home() {
     styleConfig: DocxStyleConfig,
     folder: string,
     render: RenderOptions,
-    writableDir: SaveDirHandle | null
+    writableDir: SaveDirHandle | null,
+    coverLetterText: Promise<string> | null = null
   ): Promise<void> {
     const contentType = res.headers.get("content-type") ?? "";
 
@@ -1976,6 +2025,27 @@ export default function Home() {
         setQaError(null);
       }
 
+      // Cover letter (written in parallel with the resume). A failure here never blocks the resume.
+      let coverPdf: Blob | null = null;
+      if (coverLetterText) {
+        setLoadingLabel("Saving cover letter…");
+        try {
+          const paragraphs = coverLetterParagraphs(await coverLetterText);
+          if (paragraphs.length === 0) throw new Error("the AI returned no text");
+          coverPdf = await docToPdfBlob(
+            buildCoverLetterDoc(paragraphs, resumeHeader(resume, personName.trim()), {
+              fontFamily: styleConfig.body.fontFamily,
+              fontSizePt: styleConfig.body.fontSizePt,
+              page: styleConfig.page,
+            })
+          );
+        } catch (err) {
+          setCoverWarning(
+            `Cover letter not created (${err instanceof Error ? err.message : "failed"}). The resume was saved.`
+          );
+        }
+      }
+
       const doc = buildDocFromResponse(data, styleConfig, render);
       const result = await saveResumeToPc(
         doc,
@@ -1983,7 +2053,8 @@ export default function Home() {
         folder,
         generatedFileName,
         jobDescription,
-        writableDir
+        writableDir,
+        coverPdf
       );
       setSavedPath(result.path);
       // Clear company/role so the next run starts fresh.
@@ -2002,6 +2073,7 @@ export default function Home() {
     setError(null);
     setLastResponse(null);
     setSavedPath(null);
+    setCoverWarning(null);
 
     if (!personName.trim()) {
       setError("Your name is required.");
@@ -2048,6 +2120,14 @@ export default function Home() {
     const generatedFileName = `${nameBase}.docx`;
     const folder = buildFolderName(company, role, nameBase);
 
+    // Start the cover letter now so it is written while the resume streams.
+    // (No file name is sent, so the server doesn't count it as an application.)
+    let coverLetterText: Promise<string> | null = null;
+    if (withCoverLetter && resume.trim()) {
+      coverLetterText = askChat(coverLetterPrompt(resume, company.trim(), role.trim(), jobDescription));
+      coverLetterText.catch(() => {}); // handled when awaited; avoid an unhandled rejection meanwhile
+    }
+
     try {
       const res = await fetchWithRetry("/api/chat", {
         method: "POST",
@@ -2075,7 +2155,8 @@ export default function Home() {
         docxStyle,
         folder,
         template.render,
-        writableDir
+        writableDir,
+        coverLetterText
       );
       loadMyCounts(); // the server counted this resume
     } catch (err) {
@@ -2195,6 +2276,7 @@ export default function Home() {
     setQaError(null);
     setSavedPath(null);
     setError(null);
+    setCoverWarning(null);
     setCompany("");
     setRole("");
     setJobDescription("");
@@ -3004,9 +3086,26 @@ export default function Home() {
             fontWeight: 500,
           }}
         >
-          {loading ? loadingLabel : "Generate & save PDF"}
+          {loading ? loadingLabel : withCoverLetter ? "Generate & save PDFs" : "Generate & save PDF"}
         </button>
+        <label
+          style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem", fontSize: "0.9rem", cursor: "pointer" }}
+        >
+          <input
+            type="checkbox"
+            checked={withCoverLetter}
+            onChange={(e) => toggleCoverLetter(e.target.checked)}
+            disabled={loading}
+          />
+          Also create a cover letter (PDF)
+        </label>
       </form>
+
+      {coverWarning && (
+        <p role="status" style={{ marginTop: "1rem", color: "#fbbf24", fontSize: "0.9rem" }}>
+          {coverWarning}
+        </p>
+      )}
 
       {error && (
         <p
